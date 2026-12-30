@@ -120,7 +120,7 @@ class TestMultiRailReconciler(unittest.TestCase):
 
 
     def test_stale_past_timestamp_cannot_bypass_rolling_cap(self) -> None:
-        fw = RiskFirewall()
+        fw = AgentGuardFirewall()
         spent = 0.0
         for k in range(6):
             ts = 1.0 if k % 2 == 0 else time.time()
