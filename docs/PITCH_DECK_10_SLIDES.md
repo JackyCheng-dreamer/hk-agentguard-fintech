@@ -41,7 +41,7 @@
 - **Enterprise (Banks / Licensed Virtual Asset Entities):** Annual on-prem compliance license + custom HKMA reporting packs (`HK$300k+/yr`).
 
 ## Slide 8 — Go-To-Market & Pilot Strategy (Hong Kong → GBA)
-- **Phase 1 (Months 1–3):** Pilot with 5 Hong Kong Web3/cross-border e-commerce SMEs managing `FPS_HKD` + `USDC` payouts.
+- **Phase 1 (Months 1–3):** Signed pilot LOIs with 3 Hong Kong Web3/cross-border e-commerce SMEs (scaling to 5 paying pilots in M7–M9) managing `FPS_HKD` + `USDC` payouts.
 - **Phase 2 (Months 4–6):** Integrate bank CSV/ISO 20022 connectors & Slack/Lark/WhatsApp 1-tap human approval holds.
 - **Phase 3 (Months 7–12):** Expand to GBA cross-border trade corridors (`HKD` ↔ `CNY`/digital-asset settlement governance).
 
