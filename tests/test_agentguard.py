@@ -132,5 +132,104 @@ class TestMultiRailReconciler(unittest.TestCase):
                 spent += d.amount_hkd
         self.assertLessEqual(spent, fw.policy.rolling_agent_limit_hkd)
 
+    def test_round6_untrusted_recipient_approve_hold_cap_recheck_and_global_reconcile(self) -> None:
+        fw = AgentGuardFirewall(
+            PolicyConfig(
+                max_auto_tx_hkd=5000.0,
+                hard_block_tx_hkd=50000.0,
+                rolling_agent_limit_hkd=12000.0,
+                max_tx_per_window=4,
+            ),
+            approval_secret="sec-r6",
+        )
+        # Untrusted recipient MUST NOT get ALLOW even if caller sets is_new_recipient=False
+        d_untr = fw.evaluate(PaymentIntent("u1", "a_r6", "FPS_HKD", 4900.0, "HKD", "attacker:unknown-shell-99", "invoice", is_new_recipient=False))
+        self.assertIn("unverified_recipient", d_untr.reasons)
+        self.assertGreaterEqual(d_untr.risk_score, 0.30)
+
+        # Two holds of 8000 HKD each: approving first succeeds; approving second breaches rolling cap (16000 > 12000)!
+        h1 = fw.evaluate(PaymentIntent("h1", "a_hold", "FPS_HKD", 8000.0, "HKD", "fps:+85290000001", "ok"))
+        h2 = fw.evaluate(PaymentIntent("h2", "a_hold", "FPS_HKD", 8000.0, "HKD", "fps:+85290000001", "ok"))
+        self.assertEqual(h1.verdict, "HOLD_FOR_HUMAN")
+        self.assertEqual(h2.verdict, "HOLD_FOR_HUMAN")
+        a1 = fw.approve_hold(str(h1.hold_id), "sec-r6")
+        self.assertEqual(a1.verdict, "ALLOW")
+        a2 = fw.approve_hold(str(h2.hold_id), "sec-r6")
+        self.assertEqual(a2.verdict, "BLOCK")
+        self.assertIn("rolling_hkd_cap_exceeded_at_approval", a2.reasons)
+        # Monotonic audit timestamps
+        log = fw.get_audit_log()
+        ts_list = [float(e["timestamp"]) for e in log]
+        self.assertEqual(ts_list, sorted(ts_list))
+        ok, bad, _ = fw.verify_audit_chain_with_count()
+        self.assertTrue(ok, f"audit broken at {bad}")
+
+        # Global sorted edge matching achieves 2/2 where greedy got 1/2
+        rec = MultiRailReconciler(amount_tolerance_hkd=1.0, time_tolerance_sec=150.0)
+        rep = rec.reconcile(
+            [
+                LedgerRecord("i1", "FPS_HKD", "OUT", 100.0, "HKD", "V", 100.0),
+                LedgerRecord("i2", "FPS_HKD", "OUT", 100.0, "HKD", "V", 0.0),
+            ],
+            [
+                LedgerRecord("e1", "FPS_HKD", "OUT", 100.0, "HKD", "V", 120.0),
+                LedgerRecord("e2", "FPS_HKD", "OUT", 100.0, "HKD", "V", 240.0),
+            ],
+        )
+        self.assertEqual(rep.matched_count, 2)
+
+        # Validation rejects bool tolerances and unknown rail
+        with self.assertRaises(ValueError):
+            MultiRailReconciler(amount_tolerance_hkd=float("nan"))
+        with self.assertRaises(ValueError):
+            LedgerRecord("x", "UNKNOWN_RAIL", "IN", 10.0, "EUR", "V", 100.0)
+
+    def test_demo_server_csrf_and_strict_json_types(self) -> None:
+        import json, threading, urllib.error, urllib.request
+        from http.server import ThreadingHTTPServer
+        from agentguard.demo_server import make_handler
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(AgentGuardFirewall()))
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Unknown GET returns 404
+            with self.assertRaises(urllib.error.HTTPError) as c404:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/nonexistent", timeout=4)
+            self.assertEqual(c404.exception.code, 404)
+            # Non-local Origin rejected (403)
+            r_csrf = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/evaluate",
+                data=b'{"amount":100}',
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as c403:
+                urllib.request.urlopen(r_csrf, timeout=4)
+            self.assertEqual(c403.exception.code, 403)
+            # JSON bool amount rejected (400)
+            r_bool = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/evaluate",
+                data=b'{"amount":true}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as c400:
+                urllib.request.urlopen(r_bool, timeout=4)
+            self.assertEqual(c400.exception.code, 400)
+            # text/plain Content-Type rejected (415)
+            r_415 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/evaluate",
+                data=b'{"amount":100}',
+                headers={"Content-Type": "text/plain"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as c415:
+                urllib.request.urlopen(r_415, timeout=4)
+            self.assertEqual(c415.exception.code, 415)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 if __name__ == "__main__":
     unittest.main()

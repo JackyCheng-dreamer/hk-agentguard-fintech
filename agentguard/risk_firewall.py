@@ -59,6 +59,9 @@ class PolicyConfig:
     usd_to_hkd_rate: float = DEFAULT_USD_TO_HKD
     max_future_skew_sec: float = 60.0
     max_past_skew_sec: float = 300.0
+    hold_ttl_sec: float = 900.0
+    max_pending_holds: int = 1000
+    max_audit_entries: int = 10_000
 
     def __post_init__(self) -> None:
         if not (_is_finite_number(self.usd_to_hkd_rate) and self.usd_to_hkd_rate > 0):
@@ -69,6 +72,24 @@ class PolicyConfig:
             raise ValueError("hard_block_tx_hkd must be finite and >= max_auto_tx_hkd")
         if not (_is_finite_number(self.rolling_agent_limit_hkd) and self.rolling_agent_limit_hkd > 0):
             raise ValueError("rolling_agent_limit_hkd must be finite and > 0")
+        if not (_is_finite_number(self.rolling_window_sec) and self.rolling_window_sec > 0):
+            raise ValueError("rolling_window_sec must be finite and > 0")
+        if isinstance(self.max_tx_per_window, bool) or not isinstance(self.max_tx_per_window, int) or self.max_tx_per_window < 1:
+            raise ValueError("max_tx_per_window must be an int >= 1")
+        if not (_is_finite_number(self.risk_hold_score) and 0.0 < float(self.risk_hold_score) <= 1.0):
+            raise ValueError("risk_hold_score must be in (0, 1]")
+        if not (_is_finite_number(self.risk_block_score) and float(self.risk_hold_score) <= float(self.risk_block_score) <= 1.0):
+            raise ValueError("risk_block_score must be in [risk_hold_score, 1]")
+        if not (_is_finite_number(self.max_future_skew_sec) and self.max_future_skew_sec >= 0):
+            raise ValueError("max_future_skew_sec must be finite and >= 0")
+        if not (_is_finite_number(self.max_past_skew_sec) and self.max_past_skew_sec >= 0):
+            raise ValueError("max_past_skew_sec must be finite and >= 0")
+        if not (_is_finite_number(self.hold_ttl_sec) and self.hold_ttl_sec > 0):
+            raise ValueError("hold_ttl_sec must be finite and > 0")
+        if isinstance(self.max_pending_holds, bool) or not isinstance(self.max_pending_holds, int) or self.max_pending_holds < 1:
+            raise ValueError("max_pending_holds must be an int >= 1")
+        if isinstance(self.max_audit_entries, bool) or not isinstance(self.max_audit_entries, int) or self.max_audit_entries < 10:
+            raise ValueError("max_audit_entries must be an int >= 10")
 
 
 @dataclass(frozen=True)
@@ -152,6 +173,8 @@ class AgentGuardFirewall:
         self._lock = threading.RLock()
         self._history: Dict[str, List[Tuple[float, float]]] = {}
         self._audit_log: List[Dict[str, object]] = []
+        self._audit_anchor_hash: str = self.GENESIS_HASH
+        self._audit_base_index: int = 0
         self._pending_holds: Dict[str, Dict[str, object]] = {}
 
     def _canonical_bytes(self, payload: Dict[str, object]) -> bytes:
@@ -160,8 +183,20 @@ class AgentGuardFirewall:
     def _prune_window(self, agent_id: str, ref_ts: float) -> List[Tuple[float, float]]:
         cutoff = ref_ts - self.policy.rolling_window_sec
         kept = [(ts, amt) for ts, amt in self._history.get(agent_id, []) if ts >= cutoff]
-        self._history[agent_id] = kept
+        if kept:
+            self._history[agent_id] = kept
+        else:
+            self._history.pop(agent_id, None)
         return kept
+
+    def _evict_expired_holds(self, now: float) -> None:
+        cutoff = now - self.policy.hold_ttl_sec
+        expired = [hid for hid, rec in self._pending_holds.items() if float(rec["created_wall_ts"]) < cutoff]
+        for hid in expired:
+            self._pending_holds.pop(hid, None)
+        while len(self._pending_holds) > self.policy.max_pending_holds:
+            oldest_key = next(iter(self._pending_holds))
+            self._pending_holds.pop(oldest_key, None)
 
     def _append_audit(
         self,
@@ -173,8 +208,12 @@ class AgentGuardFirewall:
         eff_ts: float,
         human_cleared: bool = False,
     ) -> Tuple[int, str]:
-        prev_hash = str(self._audit_log[-1]["hash"]) if self._audit_log else self.GENESIS_HASH
-        idx = len(self._audit_log)
+        if len(self._audit_log) >= self.policy.max_audit_entries:
+            dropped = self._audit_log.pop(0)
+            self._audit_anchor_hash = str(dropped["hash"])
+            self._audit_base_index += 1
+        prev_hash = str(self._audit_log[-1]["hash"]) if self._audit_log else self._audit_anchor_hash
+        idx = self._audit_base_index + len(self._audit_log)
         safe_amt = float(intent.amount) if _is_finite_number(intent.amount) else None
         payload: Dict[str, object] = {
             "index": idx,
@@ -271,9 +310,9 @@ class AgentGuardFirewall:
                 reasons.append(f"above_auto_tx_limit:{amt_hkd:.2f}>{p.max_auto_tx_hkd:.2f}")
                 risk = max(risk, 0.58)
 
-            trusted = recip in tuple(x.lower() for x in p.trusted_recipients)
-            if intent.is_new_recipient and not trusted:
-                reasons.append("new_unverified_recipient")
+            trusted = recip in tuple(x.strip().lower() for x in p.trusted_recipients)
+            if not trusted:
+                reasons.append("unverified_recipient")
                 risk = min(1.0, risk + 0.30)
 
             recent = self._prune_window(intent.agent_id, server_now)
@@ -298,13 +337,16 @@ class AgentGuardFirewall:
                     reasons.append("cleared_by_human_approval")
                 else:
                     verdict = "HOLD_FOR_HUMAN"
+                    self._evict_expired_holds(server_now)
                     hold_id = "hold_" + secrets.token_hex(8)
                     self._pending_holds[hold_id] = {
                         "intent": intent,
                         "amount_hkd": amt_hkd,
+                        "risk_score": round(risk, 4),
                         "reasons": tuple(reasons),
-                        "eff_ts": eff_ts,
+                        "created_wall_ts": server_now,
                     }
+                    self._evict_expired_holds(server_now)
             else:
                 verdict = "ALLOW"
 
@@ -323,17 +365,36 @@ class AgentGuardFirewall:
         with self._lock:
             if not hmac.compare_digest(str(approval_secret), self._approval_secret):
                 raise PermissionError("Invalid approval secret")
+            now = time.time()
+            self._evict_expired_holds(now)
             rec = self._pending_holds.pop(hold_id, None)
             if rec is None:
-                raise KeyError(f"Unknown or already-resolved hold_id: {hold_id}")
+                raise KeyError(f"Unknown, expired, or already-resolved hold_id: {hold_id}")
             intent: PaymentIntent = rec["intent"]  # type: ignore[assignment]
             amt_hkd = float(rec["amount_hkd"])  # type: ignore[arg-type]
+            orig_risk = float(rec.get("risk_score", 0.0))  # type: ignore[arg-type]
             orig_reasons: Tuple[str, ...] = rec["reasons"]  # type: ignore[assignment]
-            eff_ts = float(rec["eff_ts"])  # type: ignore[arg-type]
+            # Re-check sanctions & rolling velocity limits at approval time (monotonic wall clock!)
+            recip = intent.recipient_id.strip().lower()
+            sanctioned = recip in tuple(x.strip().lower() for x in self.policy.sanctioned_recipients)
+            recent = self._prune_window(intent.agent_id, now)
+            rolling_spent = sum(a for _, a in recent)
+            if sanctioned:
+                reasons = orig_reasons + ("sanctioned_recipient_at_approval",)
+                idx, digest = self._append_audit(intent, "BLOCK", 1.0, amt_hkd, reasons, now, human_cleared=False)
+                return FirewallDecision(intent.intent_id, "BLOCK", 1.0, amt_hkd, reasons, idx, digest, now)
+            if len(recent) + 1 > self.policy.max_tx_per_window:
+                reasons = orig_reasons + ("velocity_count_exceeded_at_approval",)
+                idx, digest = self._append_audit(intent, "BLOCK", max(orig_risk, 0.85), amt_hkd, reasons, now, human_cleared=False)
+                return FirewallDecision(intent.intent_id, "BLOCK", max(orig_risk, 0.85), amt_hkd, reasons, idx, digest, now)
+            if rolling_spent + amt_hkd > self.policy.rolling_agent_limit_hkd:
+                reasons = orig_reasons + ("rolling_hkd_cap_exceeded_at_approval",)
+                idx, digest = self._append_audit(intent, "BLOCK", max(orig_risk, 0.80), amt_hkd, reasons, now, human_cleared=False)
+                return FirewallDecision(intent.intent_id, "BLOCK", max(orig_risk, 0.80), amt_hkd, reasons, idx, digest, now)
             reasons = orig_reasons + ("cleared_by_human_approval",)
-            self._history.setdefault(intent.agent_id, []).append((eff_ts, amt_hkd))
-            idx, digest = self._append_audit(intent, "ALLOW", 0.0, amt_hkd, reasons, eff_ts, human_cleared=True)
-            return FirewallDecision(intent.intent_id, "ALLOW", 0.0, amt_hkd, reasons, idx, digest, eff_ts)
+            self._history.setdefault(intent.agent_id, []).append((now, amt_hkd))
+            idx, digest = self._append_audit(intent, "ALLOW", orig_risk, amt_hkd, reasons, now, human_cleared=True)
+            return FirewallDecision(intent.intent_id, "ALLOW", orig_risk, amt_hkd, reasons, idx, digest, now)
 
     def get_audit_log(self) -> List[Dict[str, object]]:
         with self._lock:
@@ -342,14 +403,15 @@ class AgentGuardFirewall:
     def verify_audit_chain_with_count(self) -> Tuple[bool, Optional[int], int]:
         """Atomically verify every SHA-256 link and return (ok, bad_index, entry_count)."""
         with self._lock:
-            expected_prev = self.GENESIS_HASH
-            for idx, entry in enumerate(self._audit_log):
-                if entry.get("index") != idx or entry.get("prev_hash") != expected_prev:
-                    return False, idx, len(self._audit_log)
+            expected_prev = self._audit_anchor_hash
+            for offset, entry in enumerate(self._audit_log):
+                expected_idx = self._audit_base_index + offset
+                if entry.get("index") != expected_idx or entry.get("prev_hash") != expected_prev:
+                    return False, expected_idx, len(self._audit_log)
                 payload = {k: v for k, v in entry.items() if k != "hash"}
                 calc = hashlib.sha256(self._canonical_bytes(payload)).hexdigest()
                 if calc != entry.get("hash"):
-                    return False, idx, len(self._audit_log)
+                    return False, expected_idx, len(self._audit_log)
                 expected_prev = calc
             return True, None, len(self._audit_log)
 
