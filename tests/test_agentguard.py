@@ -119,5 +119,18 @@ class TestMultiRailReconciler(unittest.TestCase):
         self.assertEqual(rep.unmatched_internal, [])
 
 
+    def test_stale_past_timestamp_cannot_bypass_rolling_cap(self) -> None:
+        fw = RiskFirewall()
+        spent = 0.0
+        for k in range(6):
+            ts = 1.0 if k % 2 == 0 else time.time()
+            d = fw.evaluate(PaymentIntent(f"past_{k}", "a_past", "FPS_HKD", 4901.0, "HKD", "fps:+85290000001", "x", timestamp=ts))
+            if ts == 1.0:
+                self.assertEqual(d.verdict, "BLOCK")
+                self.assertIn("stale_past_timestamp_rejected", d.reasons)
+            elif d.verdict == "ALLOW":
+                spent += d.amount_hkd
+        self.assertLessEqual(spent, fw.policy.rolling_agent_limit_hkd)
+
 if __name__ == "__main__":
     unittest.main()

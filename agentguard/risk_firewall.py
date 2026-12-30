@@ -58,6 +58,7 @@ class PolicyConfig:
     allowed_rails: Tuple[str, ...] = SUPPORTED_RAILS
     usd_to_hkd_rate: float = DEFAULT_USD_TO_HKD
     max_future_skew_sec: float = 60.0
+    max_past_skew_sec: float = 300.0
 
     def __post_init__(self) -> None:
         if not (_is_finite_number(self.usd_to_hkd_rate) and self.usd_to_hkd_rate > 0):
@@ -219,7 +220,11 @@ class AgentGuardFirewall:
                 rs = ("future_timestamp_rejected",)
                 idx, digest = self._append_audit(intent, "BLOCK", 1.0, 0.0, rs, server_now)
                 return FirewallDecision(intent.intent_id, "BLOCK", 1.0, 0.0, rs, idx, digest, server_now)
-            eff_ts = ts_val
+            if ts_val < server_now - p.max_past_skew_sec:
+                rs = ("stale_past_timestamp_rejected",)
+                idx, digest = self._append_audit(intent, "BLOCK", 1.0, 0.0, rs, server_now)
+                return FirewallDecision(intent.intent_id, "BLOCK", 1.0, 0.0, rs, idx, digest, server_now)
+            eff_ts = server_now
 
             if not _is_finite_number(intent.amount) or float(intent.amount) <= 0:
                 rs = ("non_positive_or_non_finite_amount",)
@@ -271,7 +276,7 @@ class AgentGuardFirewall:
                 reasons.append("new_unverified_recipient")
                 risk = min(1.0, risk + 0.30)
 
-            recent = self._prune_window(intent.agent_id, max(eff_ts, min(server_now, eff_ts)))
+            recent = self._prune_window(intent.agent_id, server_now)
             rolling_spent = sum(a for _, a in recent)
             if len(recent) + 1 > p.max_tx_per_window:
                 reasons.append(f"velocity_count_exceeded:{len(recent)+1}>{p.max_tx_per_window}")

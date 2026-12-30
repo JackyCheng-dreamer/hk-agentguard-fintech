@@ -1,6 +1,6 @@
 # AgentGuard HK — 10-Slide Pitch Deck
 **AI Agent Payment Risk Firewall & Multi-Rail HKD/FPS ↔ Stablecoin Reconciliation Engine**  
-*Prepared for: HKSTP Ideation Programme (Cohort 27-24) · Hong Kong Techathon+ 2027 · CityU HK Tech 300 · Cyberport CCMF*
+*Prepared for: HKSTP Ideation Programme (Cohort 27-24) · HKU TEC SEED · Cyberport CCMF (Individual Track)*
 
 ---
 

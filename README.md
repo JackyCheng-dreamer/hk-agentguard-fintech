@@ -26,7 +26,7 @@ python3 -m agentguard.demo_server --host 127.0.0.1 --port 8090
 ```
 
 ## Pitch Deck
-See [docs/PITCH_DECK_10_SLIDES.md](./docs/PITCH_DECK_10_SLIDES.md) (tailored for HKSTP Ideation, Hong Kong Techathon+ 2027, CityU HK Tech 300, and Cyberport CCMF).
+See [docs/PITCH_DECK_10_SLIDES.md](./docs/PITCH_DECK_10_SLIDES.md) (aligned with the 11-slide HK Grant Visual Deck for HKSTP Ideation Cohort 27-24, HKU TEC SEED, and Cyberport CCMF; Techathon+ Open Group requires 2–6 team members).
 
 ## Security & Synthetic Data Notice
 All phone numbers, merchant IDs, and transaction records inside this repository are **100% synthetic demo fixtures**. Zero real customer PII, credentials, or private keys are stored in this repository.
